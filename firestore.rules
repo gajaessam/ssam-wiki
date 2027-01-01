@@ -1,0 +1,107 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{db}/documents {
+    function signedIn() { return request.auth != null; }
+    function isTeacherLogin() { return signedIn() && request.auth.token.firebase.sign_in_provider == 'google.com'; }
+
+    // 초대 코드는 콘솔에서만 만들고 끈다. 앱에서는 읽을 수 없다.
+    match /invites/{code} { allow read, write: if false; }
+
+    match /teachers/{uid} {
+      allow get: if isTeacherLogin() && request.auth.uid == uid;
+      allow create: if isTeacherLogin() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['invite', 'createdAt'])
+        && get(/databases/$(db)/documents/invites/$(request.resource.data.invite)).data.active == true;
+    }
+
+    // 교사가 고른 글만 복사해 둔 공개본. 링크(코드)를 아는 사람이 읽는다.
+    match /published/{code} {
+      allow get: if true;
+      allow write: if signedIn()
+        && get(/databases/$(db)/documents/wikis/$(code)).data.ownerUid == request.auth.uid;
+    }
+
+    match /wikis/{code} {
+      function wiki() { return get(/databases/$(db)/documents/wikis/$(code)).data; }
+      function isOwner() { return signedIn() && wiki().ownerUid == request.auth.uid; }
+      function isOpen() {
+        return wiki().closed == false
+          && request.time.toMillis() >= wiki().startAt
+          && request.time.toMillis() <= wiki().endAt;
+      }
+
+      allow get: if signedIn();
+      allow list: if signedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isTeacherLogin()
+        && exists(/databases/$(db)/documents/teachers/$(request.auth.uid))
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.code == code
+        && code.matches('^[A-Z0-9]{6}$')
+        && request.resource.data.sectionIds.size() <= 20;
+      allow update: if signedIn() && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.code == code
+        && request.resource.data.sectionIds.size() <= 20;
+      allow delete: if signedIn() && resource.data.ownerUid == request.auth.uid;
+
+      // 참여 인원 수. 새 참여자 등록과 같은 묶음에서만 1씩 늘어난다.
+      match /meta/count {
+        allow get: if signedIn();
+        allow create: if signedIn() && request.resource.data == {'n': 0}
+          && getAfter(/databases/$(db)/documents/wikis/$(code)).data.ownerUid == request.auth.uid;
+        allow update: if signedIn()
+          && request.resource.data.keys().hasOnly(['n'])
+          && request.resource.data.n == resource.data.n + 1
+          && request.resource.data.n <= 60
+          && !exists(/databases/$(db)/documents/wikis/$(code)/members/$(request.auth.uid))
+          && existsAfter(/databases/$(db)/documents/wikis/$(code)/members/$(request.auth.uid));
+        allow delete: if isOwner();
+      }
+
+      match /members/{uid} {
+        allow get: if signedIn() && (request.auth.uid == uid || isOwner());
+        allow list: if isOwner();
+        allow create: if signedIn() && request.auth.uid == uid && isOpen()
+          && request.resource.data.keys().hasOnly(['blocked', 'joinedAt'])
+          && request.resource.data.blocked == false
+          && request.resource.data.joinedAt == request.time
+          && getAfter(/databases/$(db)/documents/wikis/$(code)/meta/count).data.n
+             == get(/databases/$(db)/documents/wikis/$(code)/meta/count).data.n + 1;
+        allow update: if isOwner()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['blocked'])
+          && request.resource.data.blocked is bool;
+        allow delete: if isOwner();
+      }
+
+      match /posts/{id} {
+        function canWrite() {
+          return signedIn() && isOpen()
+            && get(/databases/$(db)/documents/wikis/$(code)/members/$(request.auth.uid)).data.blocked == false;
+        }
+        function validPost() {
+          let d = request.resource.data;
+          return d.keys().hasOnly(['authorId', 'sectionId', 'text', 'createdAt', 'updatedAt'])
+            && d.authorId == request.auth.uid
+            && d.sectionId is string && d.sectionId in wiki().sectionIds
+            && (id == d.authorId + '_' + d.sectionId + '_0'
+              || id == d.authorId + '_' + d.sectionId + '_1'
+              || id == d.authorId + '_' + d.sectionId + '_2')
+            && d.text is string && d.text.size() > 0 && d.text.size() <= 1200
+            && d.updatedAt == request.time;
+        }
+        allow read: if signedIn() && (resource.data.authorId == request.auth.uid || isOwner());
+        allow create: if canWrite() && validPost() && request.resource.data.createdAt == request.time;
+        allow update: if canWrite() && validPost()
+          && resource.data.authorId == request.auth.uid
+          && request.resource.data.createdAt == resource.data.createdAt;
+        allow delete: if signedIn()
+          && (isOwner() || (resource.data.authorId == request.auth.uid && isOpen()));
+      }
+
+      // 담기, 빼기, 묶기 기록. 학생은 자기 글이 빠졌는지 알 수 없다.
+      match /private/curation {
+        allow read, write: if isOwner();
+      }
+    }
+  }
+}
